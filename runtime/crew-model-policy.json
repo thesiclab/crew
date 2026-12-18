@@ -1,0 +1,18 @@
+{
+  "codex": [
+    "openai-codex/gpt-6.1-sol",
+    "openai-codex/gpt-6.2-sol",
+    "openai-codex/gpt-6.2-astra"
+  ],
+  "codex-security": ["openai-codex/gpt-6.2-sol", "openai-codex/gpt-6.2-astra"],
+  "build": [
+    "openai-codex/gpt-6.1-sol",
+    "openai-codex/gpt-6.2-sol",
+    "openai-codex/gpt-6.2-astra"
+  ],
+  "judge": [
+    "openai-codex/gpt-6.1-sol",
+    "openai-codex/gpt-6.2-sol",
+    "openai-codex/gpt-6.2-astra"
+  ]
+}

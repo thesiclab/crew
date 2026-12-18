@@ -1,0 +1,51 @@
+{
+  "schema": "review-judge/1",
+  "about": "Crew review policy. Missing or invalid configuration prevents skipping review.",
+  "judge_command": "omp",
+  "build_model": "openai-codex/gpt-6.2-sol",
+  "codex_model": "openai-codex/gpt-6.2-sol",
+  "security_model": "openai-codex/gpt-6.2-sol",
+  "judge_model": "openai-codex/gpt-6.2-sol",
+  "judge_timeout_s": 900,
+  "skip_max_changed_lines": 150,
+  "skip_max_files": 8,
+  "sensitive_path_regex": [
+    "(^|/)install[^/]*$",
+    "(^|/)[^/]*-install[^/]*$",
+    "(^|/)[^/]*undo[^/]*$",
+    "(^|/)[^/]*(apply|rollback|uninstall)[^/]*$",
+    "(^|/)sim-install[^/]*$",
+    "(^|/)(sudoers|sudoers\\.d)(/|$)",
+    "\\.(service|socket|timer|path|mount)$",
+    "(^|/)(etc|systemd|polkit[^/]*|pam\\.d|security)/",
+    "(^|/)[^/]*(auth|login|passwd|password|secret|token|cred|credential|key|cert|vault)[^/]*$",
+    "(^|/)\\.github/workflows/",
+    "(^|/)(proxy|nft|firewall|ufw|iptables)[^/]*",
+    "(^|/)(review-core|review-rounds|review-judge|second-opinion|codex-review|crew)[^/]*$"
+  ],
+  "sensitive_diff_regex": [
+    "\\bsudo\\b",
+    "\\brunuser\\b",
+    "\\bsetuid\\b|\\bsetgid\\b|\\bsetcap\\b|\\bcapabilit",
+    "\\bsystemd-run\\b|\\bsystemctl\\b",
+    "\\bchown\\b|\\bchmod\\b|\\bumask\\b|\\bsetfacl\\b",
+    "\\bEUID\\b|\\bid -u\\b|\\bgeteuid\\b|\\bgetuid\\b",
+    "/etc/(sudoers|passwd|shadow|group|pam|ssh|systemd|crew)",
+    "(?i)\\b(password|passwd|secret|token|api[_-]?key|private[_ -]?key|bearer|authorization|credential|oauth|session[_-]?cookie)\\b",
+    "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "(?i)\\b(undo|rollback|uninstall)\\b",
+    "\\beval\\b|\\bexec\\b|\\bsubprocess\\b|\\bos\\.system\\b|\\bshell=True\\b",
+    "\\brm -rf\\b|\\bshred\\b|\\bmkfs\\b|\\bdd if=",
+    "(?i)\\b(SO_PEERCRED|peercred|unix socket|AF_UNIX)\\b"
+  ],
+  "sensitive_file_regex": [
+    "\\bsudo\\b",
+    "\\brunuser\\b",
+    "\\bEUID\\b|\\bid -u\\)?\\\"? -(eq|ne) 0\\b|\\bgeteuid\\(\\)",
+    "(?i)runs? (on \\S+ )?as root\\b|\\bas root\\b",
+    "\\bsystemd-run\\b",
+    "(?i)\\binstalled as /usr/local/(s?bin|lib)/"
+  ],
+  "labels": ["security", "bug", "enhancement", "provenance"],
+  "guard_line_window": 10
+}
