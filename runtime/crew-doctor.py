@@ -15,7 +15,7 @@ import uuid
 REQUEST = Path('/usr/local/lib/crew-separated/crew-request.py')
 
 
-def live(lane):
+def live(lane, model_id=None):
     name = 'doctor-' + uuid.uuid4().hex
     env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'CREW_'))}
     env.update(GIT_CONFIG_GLOBAL='/dev/null', GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='file',
@@ -37,8 +37,9 @@ def live(lane):
         expected = git('write-tree')
         git('read-tree', 'HEAD')
         (repo / 'OK.txt').unlink()
-        with subprocess.Popen([lane / 'crew', 'build', '--build-only', '--model', 'codex', '--src', repo,
-                               '--ref', base, '--spec', spec, '--name', name, '--max-time', '120s'],
+        with subprocess.Popen([lane / 'crew', 'build', '--build-only', '--src', repo,
+                               '--ref', base, '--spec', spec, '--name', name, '--max-time', '120s',
+                               *(['--model-id', model_id] if model_id is not None else [])],
                               cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True) as job:
             try:
@@ -61,7 +62,7 @@ def live(lane):
         return git('write-tree') == expected
 
 
-def main(lane, upstream):
+def main(lane, upstream, model_id=None):
     status = subprocess.run([lane / 'crew-raw', 'status'], capture_output=True, text=True)
     for line in status.stdout.splitlines():
         if line.startswith('builders: ') or re.fullmatch(r'crew-[rb][1-9][0-9]? (?:free|busy [\w.()_-]+)', line):
@@ -82,7 +83,7 @@ def main(lane, upstream):
         print('SKIP: upstream inference (request with --live)')
     if upstream:
         try:
-            passed = live(lane)
+            passed = live(lane, model_id)
         except (OSError, ValueError, subprocess.SubprocessError):
             passed = False
         print(('PASS' if passed else 'FAIL') + ': live scratch build produced the expected OK.txt patch')
@@ -94,8 +95,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(prog='crew doctor')
     parser.add_argument('lane', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--live', action='store_true')
+    parser.add_argument('--model-id', help='model for the explicitly requested live probe')
     args = parser.parse_args()
+    if args.model_id is not None and not args.live:
+        parser.error('--model-id requires --live')
     try:
-        sys.exit(main(args.lane, args.live))
+        sys.exit(main(args.lane, args.live, args.model_id))
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit(f'FAIL: doctor unavailable: {exc}')

@@ -2,10 +2,10 @@
 
 This installer targets a clean **Ubuntu 24.04 x86-64** systemd host (or VM) with unified cgroup v2, Linux 6.5 or later, and kernel cgroup-BPF networking support. The offline installer simulation does not qualify a real VM; a successful install TEST on the target is required. This is not an installer for an existing private Crew deployment.
 
-Prerequisites: Python 3.11+, Bash, Git, GNU tar/coreutils, `jq`, `util-linux`, POSIX ACLs on `/var/lib`, `bpftool` for the running kernel, and CA certificates. On stock Ubuntu 24.04:
+Prerequisites: Python 3.11+, Bash, Git, GNU tar/coreutils, `util-linux`, POSIX ACLs on `/var/lib`, `bpftool` for the running kernel, and CA certificates. On stock Ubuntu 24.04:
 
 ```sh
-sudo apt install acl bash ca-certificates curl git jq linux-tools-common "linux-tools-$(uname -r)" python3
+sudo apt install acl bash ca-certificates curl git linux-tools-common "linux-tools-$(uname -r)" python3
 ```
 
 Allow space for the 322 MB Oh My Pi binary and temporary duplicate during install, plus working copies of the repositories you run. Each active worker can have its own full checkout. Run install and management commands in a terminal on the Crew host. Choose a single existing local login as the Crew caller; do not run `crew build` as root.
@@ -55,12 +55,12 @@ Run this block in Bash as your ordinary user. A failed check stops the block. OM
 
 ## 3. Stage and install
 
-Set `CREW_OMP` to the verified binary path, `CREW_CALLER` to your local login name, and `CREW_PROXY` to the dedicated IPv4 address and port (for example, `192.0.2.20:3128`). This block copies inputs into a private root-owned directory and rechecks the source digest before root extracts or executes anything. The installer verifies the binary again before writing host files. It prints its plan and asks for a `y` before changes.
+Set `CREW_OMP` to the verified binary path, `CREW_CALLER` to your local login name, and `CREW_PROXY` to the dedicated IPv4 address and port (for example, `192.0.2.20:3128`). For a fresh install, set `CREW_MODEL_ID` to the exact `provider/id` you authorize as the default for all Crew roles. This block copies inputs into a private root-owned directory and rechecks the source digest before root extracts or executes anything. The installer verifies the binary again before writing host files. It prints its plan and asks for a `y` before changes.
 
 ```sh
 (
   set -eu
-  : "${CREW_SOURCE_ARCHIVE:?}" "${CREW_SOURCE_SHA256:?}" "${CREW_OMP:?}" "${CREW_CALLER:?}" "${CREW_PROXY:?}"
+  : "${CREW_SOURCE_ARCHIVE:?}" "${CREW_SOURCE_SHA256:?}" "${CREW_OMP:?}" "${CREW_CALLER:?}" "${CREW_PROXY:?}" "${CREW_MODEL_ID:?Choose an admitted provider/id}"
   stage=$(sudo mktemp -d /root/crew-stage.XXXXXX)
   sudo install -m 0600 -- "$CREW_SOURCE_ARCHIVE" "$stage/crew.tar"
   sudo install -m 0600 -- "$CREW_OMP" "$stage/omp-linux-x64"
@@ -68,9 +68,13 @@ Set `CREW_OMP` to the verified binary path, `CREW_CALLER` to your local login na
   sudo mkdir -m 0700 "$stage/src"
   sudo tar --no-same-owner --no-same-permissions -xf "$stage/crew.tar" -C "$stage/src"
   sudo /usr/bin/python3 -IB "$stage/src/install-crew.py" install --omp "$stage/omp-linux-x64" \
-    --caller "$CREW_CALLER" --proxy "$CREW_PROXY" --builders 2 --reviewers 2
+    --caller "$CREW_CALLER" --proxy "$CREW_PROXY" --builders 2 --reviewers 2 --model-id "$CREW_MODEL_ID"
 )
 ```
+
+`install --model-id PROVIDER/ID` sets the trusted default for this Crew caller. Optional `--build-model`, `--review-model`, `--security-model` and `--judge-model` set independent role choices. Omit them to inherit the default. For example, `--model-id openai-codex/gpt-6.2-astra --build-model openai-codex/gpt-6.1-sol` selects Astra for both reviewers and the judge, and Sol for the builder. Before asking for confirmation, installation checks the resulting choices against the unchanged per-role allowlists and prints them. It does not log in or make a provider call. A fresh install has no built-in model choice. Either supply `--model-id` as above or replace it with all four role flags. A missing or partial choice without a default stops the install before any changes.
+
+Reinstalling this version for the same caller retains the default and explicit role choices in the root-only installer journal. When migrating from an older installer that did not journal these choices, record any customized role IDs **before** uninstalling and specify all four role flags on reinstall. The installer recognizes the previous stock config; it pauses rather than guessing the choices from an unknown legacy digest. Existing `build_model`, `codex_model` (general review), `security_model`, and `judge_model` entries take precedence over `default_model`; setting a new default does not erase them.
 
 Each reviewer slot supports one general worker and one security worker. Set both counts to positive integers with `builders + 2 × reviewers + 1 <= 32`; the extra slot is for the judge. The installer creates the accounts, locks and pool settings together. Do not edit the active pool file or move the caller UID by hand. Remove and reinstall to change slot counts or the proxy, using the same caller UID for retained data.
 
@@ -86,6 +90,8 @@ sudo /usr/local/lib/crew-separated/install-crew.py ready
 ```
 
 Use the URL and one-time device code shown by login in your own browser. Login runs Oh My Pi as **`crew-model`** inside the same restricted gateway as model traffic; it never copies your personal authentication files or loads your shell environment. Do not paste the device code into shared logs. The configured Codex account must permit device authentication and the models listed in the installed policy. `ready` checks that the enrolled gateway can resolve the required model catalog without submitting an inference request. To re-enroll, repeat `login` and `ready`.
+
+The shipped transport only supports the dedicated `openai-codex` enrollment through the two allowed CONNECT hosts. An ID alone cannot add an account, destination, API, or role grant. Each inference connection checks the exact provider-qualified ID against the pinned OMP gateway's native catalog before forwarding the prompt. The worker uses a credentialless loopback chat-completions adapter with medium reasoning; there is no alternate login, direct provider endpoint, or per-run effort setting. Supporting a different provider in production requires a separately reviewed transport, client capabilities, enrollment and egress policy. Catalog availability does not guarantee current quota or a successful inference.
 
 As the configured caller, run `crew doctor` for the installed socket and isolation diagnostics. `crew doctor --live` makes a real isolated synthetic model request and can use provider quota. The offline checks, login, and readiness are not substitutes for a successful live probe when diagnosing the provider path.
 

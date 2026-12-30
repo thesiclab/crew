@@ -11,8 +11,10 @@ KEY_RE = re.compile(r"^\s*(?:[-*]\s+)?[*_`]*\s*(" + "|".join(sorted(map(re.escap
 START_RE = re.compile(r"^\s*[*_`#\s]*=+\s*FINDINGS\s*=+[*_`\s]*$", re.I)
 END_RE = re.compile(r"^\s*[*_`#\s]*=+\s*END\s+FINDINGS\s*=+[*_`\s]*$", re.I)
 NONE_RE = re.compile(r"^\s*[*_`]*\s*NO\s+FINDINGS\b", re.I)
-SECTION_RE = re.compile(r"^## (Codex security|Codex) \(([^)]*)\): exit (\S+)\s*$")
-SECTION_LETTER = {"Codex security": ("S", "codex-security"), "Codex": ("C", "codex")}
+# Keep old headings readable without implying the role selects a particular provider.
+SECTION_LETTER = {"General review": ("C", "codex"), "Security review": ("S", "codex-security"),
+                  "Codex": ("C", "codex"), "Codex security": ("S", "codex-security")}
+SECTION_RE = re.compile(r"^## (" + "|".join(SECTION_LETTER) + r") \(([^)]*)\): exit (\S+)\s*$")
 FENCE_RE = re.compile(r"^(`{3,})markdown\s*$")
 MARKDOWN_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 STOP = set("the a an and or of to in on at is are be it its this that for with as by from when not no if then "

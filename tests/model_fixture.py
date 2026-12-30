@@ -1,5 +1,6 @@
 """Deterministic model replies for the offline tests; never installed."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -25,8 +26,15 @@ def main(args):
     if args[0] == 'ledger':
         return subprocess.call([sys.executable, '-I', __file__.replace('crew-request.py', 'bin/review-rounds'),
                                 '--ledger', str(home / 'rounds.tsv'), *args[1:]])
-    op, kind, _, _, _, sha, stage, partial, *patch = args
+    op, kind, _, model, _, sha, stage, partial, *patch = args
     assert op == 'job'
+    admitted = json.loads(Path(__file__).with_name('crew-model-policy.json').read_bytes())[kind]
+    catalog = json.loads(Path(__file__).with_name('fixture-catalog.json').read_bytes())
+    if model not in admitted or model not in catalog:
+        print('fixture broker: exact selected model not available', file=sys.stderr)
+        return 69
+    with (home / 'selected-models').open('a') as f:
+        f.write(f'{kind} {model}\n')
     stage, partial = Path(stage), Path(partial)
     partial.touch()
     prompt = (stage / 'prompt.md').read_text()

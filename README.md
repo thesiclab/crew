@@ -1,6 +1,6 @@
 # crew
 
-Crew runs Codex build and review jobs in separate sandboxed workers on systemd Linux. It takes a Git revision and a written task, then produces a patch and a review receipt for the operator.
+Crew runs build and review jobs using operator-selected gateway models in separate sandboxed workers on systemd Linux. It takes a Git revision and a written task, then produces a patch and a review receipt for the operator.
 
 ## Install
 
@@ -29,6 +29,10 @@ To review an existing revision without starting a builder:
 ```sh
 crew review --src . --ref HEAD --prompt review.md
 ```
+
+A full `crew build --model-id openai-codex/gpt-6.2-astra ...` pins that model for the builder, both reviewers, judge and fix builder. Without `--model-id`, each uses its installed role choice, then the installed default. `crew build --build-only`, `crew review`, `crew fix` and `crew doctor --live` also accept `--model-id`. `crew review` also accepts `--review-model` (formerly `--codex-model`, still accepted), `--security-model`, and `--judge-model` for individual roles. No choice changes the allowlist: a full build refuses an ID not authorized for **every** participating role before any model runs. Provider or catalog refusal does not select a substitute.
+
+The pipeline receipt lists the selected IDs, not a claim that skipped roles ran. Round two reuses the pinned models unless a new `--model-id` is authorized for that pass. Retrying a partial second pass cannot change its models. A legacy receipt without pinned choices needs an explicit model for round two. The shipped gateway supports only its dedicated Codex enrollment; see [Installation](INSTALL.md) for model choices and transport limits.
 
 Send only repositories and specs you are authorized to share with the configured model provider. Workers are isolated from provider credentials, but their prompts and selected source context can still reach the provider through the gateway.
 

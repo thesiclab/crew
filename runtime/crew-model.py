@@ -21,6 +21,12 @@ LIB = Path('/usr/local/lib/crew-separated')
 STATE = Path('/run/crew-separated/state')
 BODY_LIMIT = 16 << 20
 RESULT_LIMIT = 64 << 20
+# The dedicated device enrollment, CONNECT allowlist and worker profile are one transport.
+GATEWAY_PROVIDER = 'openai-codex'
+
+
+class ModelUnavailable(PermissionError):
+    pass
 
 
 def route(uid, unit, state=STATE, policy=LIB / 'crew-model-policy.json'):
@@ -120,6 +126,25 @@ async def native(path, body=None):
         await proc.wait()
 
 
+async def catalog():
+    status, payload = await native('/v1/models')
+    if status != 200 or not isinstance(payload, dict) or not isinstance(payload.get('data'), list):
+        raise RuntimeError('gateway catalog unavailable')
+    return {row['id'] for row in payload['data'] if isinstance(row, dict) and isinstance(row.get('id'), str)}
+
+
+async def infer_selected(body, current_model):
+    # The shipped enrollment, proxy destinations and worker reasoning profile support this transport only.
+    # A role grant or a similarly named model at another provider cannot add a transport.
+    model = body['model']
+    async with asyncio.timeout(30):
+        if model.partition('/')[0] != GATEWAY_PROVIDER or model not in await catalog():
+            raise ModelUnavailable('selected model unavailable through this gateway')
+    if current_model() != model:  # Catalog lookup must not extend a revoked or replaced lease.
+        raise PermissionError
+    return await native('/v1/chat/completions', body)
+
+
 def peer(conn):
     pid, uid, _ = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     pidfd = conn.getsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_PEERPIDFD', 77))
@@ -184,9 +209,7 @@ async def handle(conn):
             if len(lengths) != 1 or not re.fullmatch(r'[0-9]{1,8}', lengths[0]) or not 0 < int(lengths[0]) <= BODY_LIMIT:
                 raise ValueError
             body = inference(json.loads(await reader.readexactly(int(lengths[0]))), model)
-        if route(uid, unit) != model:
-            raise PermissionError
-        call = asyncio.create_task(native('/v1/chat/completions', body))
+        call = asyncio.create_task(infer_selected(body, lambda: route(uid, unit)))
         gone = asyncio.create_task(reader.read(1))
         try:
             done, _ = await asyncio.wait((call, gone), return_when=asyncio.FIRST_COMPLETED)
@@ -209,6 +232,8 @@ async def handle(conn):
             call.cancel()
             gone.cancel()
             await asyncio.gather(call, gone, return_exceptions=True)
+    except ModelUnavailable:
+        status, result = 403, b'{"error":"selected model unavailable on the enrolled gateway; no fallback"}'
     except (PermissionError, KeyError, FileNotFoundError):
         pass
     except (ValueError, TypeError, UnicodeError, RecursionError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError):
@@ -230,11 +255,12 @@ async def ready():
     # `usage accounts` reports provider and identity metadata, not tokens. Do not log identities.
     accounts = subprocess.run([LIB/'omp','usage','accounts','--json','--no-extensions'],
                               stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,check=True,timeout=30)
-    if {a['provider'] for a in json.loads(accounts.stdout)['accounts']} != {'openai-codex'}:
+    if {a['provider'] for a in json.loads(accounts.stdout)['accounts']} != {GATEWAY_PROVIDER}:
         sys.exit('crew: the gateway needs its dedicated Codex enrollment and no other provider accounts')
-    status, payload = await native('/v1/models')
-    ids = {row['id'] for row in payload['data']} if status == 200 else set()
+    ids = await catalog()
     required = {model for models in json.loads((LIB / 'crew-model-policy.json').read_bytes()).values() for model in models}
+    if not all(model.partition('/')[0] == GATEWAY_PROVIDER for model in required):
+        sys.exit('crew: policy requires a provider unsupported by this gateway transport')
     if not required <= ids:
         sys.exit('crew: gateway catalog lacks a required model')
     print('crew Codex enrollment and model catalog ready (no upstream inference performed)')

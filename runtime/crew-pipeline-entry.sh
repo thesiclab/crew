@@ -13,10 +13,10 @@ case ${1:-} in
         exec /usr/bin/python3 -I "$HELPERS/crew-pipeline.py" "$HERE" "$@" ;;
     -h|--help|'')
         echo 'Crew: separated local build and review'
-        echo '  crew build [--build-only] --src REPO --ref REF --spec FILE'
-        echo '  crew build --round2 RECEIPT'
-        echo '  crew review --src REPO --ref REF --prompt FILE'
-        echo '  crew fix --triage FILE [--ids C:F1,S:F1]'
+        echo '  crew build [--build-only] --src REPO --ref REF --spec FILE [--model-id PROVIDER/ID]'
+        echo '  crew build --round2 RECEIPT [--model-id PROVIDER/ID]'
+        echo '  crew review --src REPO --ref REF --prompt FILE [--model-id PROVIDER/ID]'
+        echo '  crew fix --triage FILE [--ids C:F1,S:F1] [--model-id PROVIDER/ID]'
         echo '  crew doctor [--live] | crew status [BUILD] | crew history --backfill'
         echo '  crew mark BUILD STATE [DETAIL] | crew close BUILD STATE DETAIL'
         echo '  crew boss {status|check|inbox|decide}'

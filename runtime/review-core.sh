@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Run one Codex profile in the selected crew review sandbox. The two profiles
-# share the same model and have separate prompts, responses, units and counters.
+# Run a general or security profile in its own review sandbox with a separately selected model.
 # Usage: review-core codex|codex-security --src REPO --ref REF
-#                    [--prompt FILE] [--name LABEL] [--model openai-codex/ID]
+#                    [--prompt FILE] [--name LABEL] [--model-id PROVIDER/ID]
 #                    [--run UUID] [--round2] [--rounds-only]
 #                    [--max-time 2h]
 # The security profile's prompt is fixed. --prompt adds context only.
@@ -18,7 +17,7 @@ HERE="$(dirname "$(readlink -f -- "$0")")"
 source "$HERE/stage-repo"
 
 KIND="${1:-}"; shift || true
-DEFAULT_MODEL=""
+MODEL_ARGS=()
 case "$KIND" in
   codex)          OUTNAME=codex-reviews;          ROLE=codex ;;
   codex-security) OUTNAME=codex-security-reviews; ROLE=security ;;
@@ -61,14 +60,14 @@ FAILS WHEN, SEVERITY, CONFIDENCE and CATEGORY on separate colon-delimited lines.
 Nit or Pre-existing and CONFIDENCE: high, medium or low. End each block with CODE: and the evidence lines
 prefixed with "> ". If there are no findings, write NO FINDINGS between the markers.
 Put the findings before the final SECURITY verdict. Provenance alone does not make that verdict yes.'
-SRC="" PROMPT="" REF="" NAME="review" MODEL="$DEFAULT_MODEL" MAXTIME="" ROUNDS_ONLY=0 EXPECTED_SHA=""
+SRC="" PROMPT="" REF="" NAME="review" MAXTIME="" ROUNDS_ONLY=0 EXPECTED_SHA=""
 PROJECT_ONLY=0 LOGICAL_RUN="" ROUND2=0
 PRINT_SEC=0 PRINT_PROVENANCE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --src) SRC="$2"; shift 2;; --prompt) PROMPT="$2"; shift 2;; --ref) REF="$2"; shift 2;;
     --expected-sha) EXPECTED_SHA="$2"; shift 2;;
-    --name) NAME="$2"; shift 2;; --model) MODEL="$2"; shift 2;; --max-time) MAXTIME="$2"; shift 2;;
+    --name) NAME="$2"; shift 2;; --model|--model-id) MODEL_ARGS=("$2"); shift 2;; --max-time) MAXTIME="$2"; shift 2;;
     --rounds-only) ROUNDS_ONLY=1; shift;; --project-only) PROJECT_ONLY=1; shift;;
     --run) [[ -n ${2:-} ]] || { echo '--run needs a lowercase UUID' >&2; exit 2; }; LOGICAL_RUN=$2; shift 2;;
     --round2) ROUND2=1; shift;;
@@ -88,10 +87,7 @@ if [ "$PRINT_PROVENANCE" = 1 ]; then
   exit 0
 fi
 [ -n "$SRC" ] && { [ -d "$SRC/.git" ] || [ -f "$SRC/.git" ]; } || { echo "--src must be a git repo" >&2; exit 2; }
-if [[ -z $MODEL ]]; then
-  MODEL=$(/usr/bin/jq -er --arg role "$ROLE" '.[$role + "_model"] | strings' /etc/crew/review-judge.json)
-fi
-case "$MODEL" in openai-codex/?*) ;; *) echo "--model: openai-codex/<id> only" >&2; exit 2;; esac
+MODEL=$("$HERE/review-judge" model -- "$KIND" "${MODEL_ARGS[@]}")
 if [ "$ROLE" = security ]; then   # security: the prompt is fixed here; --prompt only adds context, and is optional
   [ -z "$PROMPT" ] || [ -f "$PROMPT" ] || { echo "--prompt: no such file: $PROMPT" >&2; exit 2; }
 else
@@ -113,7 +109,7 @@ SHA="$(crew_git -C "$SRC" rev-parse --verify --end-of-options "$REF^{commit}")"
 [[ -z $EXPECTED_SHA || $EXPECTED_SHA == "$SHA" ]] || { echo 'review ref moved' >&2; exit 2; }
 BASE="$(crew_git -C "$SRC" rev-parse --verify --quiet 'refs/remotes/origin/HEAD^{commit}' || true)"
 
-# 1b. The round limit (Codex and security each have their own count; probes record nothing).
+# 1b. The round limit (general and security each have their own count; probes record nothing).
 RUN_ID="$ID-$$" ROUND="" ROUND_OPEN=0
 rounds_ro() { /usr/bin/python3 -I "$ROUNDS" --ledger "$ROUNDS_LEDGER" "$@"; }       # read-only, as the caller
 # Keep the existing ledger writer separate from the sandbox UID.
@@ -175,7 +171,7 @@ stage_repo "$SRC" "$SHA" "$STAGE/repo"
     echo "---"
     echo
     if [ "$ROLE" = security ]; then
-      echo "This is Codex security review $ROUND$ROUND_LIMIT for run $LOGICAL_RUN ($PROJ_REPO, branch $PROJ_BRANCH)."
+      echo "This is security review $ROUND$ROUND_LIMIT for run $LOGICAL_RUN ($PROJ_REPO, branch $PROJ_BRANCH)."
       echo
       printf '%s\n' "$SECURITY_PROMPT"
       if [ -n "$PROMPT" ]; then
@@ -189,7 +185,7 @@ stage_repo "$SRC" "$SHA" "$STAGE/repo"
         cat "$PROMPT"
       fi
     else
-      echo "This is Codex review $ROUND$ROUND_LIMIT for run $LOGICAL_RUN ($PROJ_REPO, branch $PROJ_BRANCH)."
+      echo "This is general review $ROUND$ROUND_LIMIT for run $LOGICAL_RUN ($PROJ_REPO, branch $PROJ_BRANCH)."
       echo
       cat "$PROMPT"
       printf '\n\n---\n\n%s\n' "$PROVENANCE_PROMPT"
@@ -225,7 +221,7 @@ with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
 if ! has_answer "$OUTDIR/$ID.md" && has_answer "$STAGE/partial.md"; then
   cp -- "$STAGE/partial.md" "$OUTDIR/$ID.partial.md"
 fi
-# No answer at all: say why on the wrapper line (notrun=), so second-opinion can fall back. The log is the model
+# No answer at all: say why on the wrapper line (notrun=), so second-opinion can report it. The log is the model
 # CLI's own diagnostics (the caller's file); the answer text is never consulted for this.
 NOTRUN=""
 if ! has_answer "$OUTDIR/$ID.md"; then
@@ -271,5 +267,5 @@ if [ "$ROUND_OPEN" = 1 ]; then
 fi
 
 # 3. Clean the scratch copy (the EXIT trap does it, as the reviewer). The answer stays in the answers folder.
-echo "exit=$RC commit=$SHA${BASE:+ base=$BASE}${ROUND:+ round=$ROUND} answer=$OUTDIR/$ID.md log=$OUTDIR/$ID.log${NOTRUN:+ notrun=$NOTRUN}"
+echo "exit=$RC commit=$SHA${BASE:+ base=$BASE}${ROUND:+ round=$ROUND} answer=$OUTDIR/$ID.md log=$OUTDIR/$ID.log model=$MODEL${NOTRUN:+ notrun=$NOTRUN}"
 exit "$RC"

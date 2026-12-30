@@ -223,6 +223,42 @@ def identity(name):
     return [info.pw_uid, info.pw_gid]
 
 
+# Older journals retained only the installed file digest, not the model choices.
+LEGACY_STOCK_JUDGE = 'd297f760c13a1517fff76ba87b5c8bf745e4404f6cb9e416ea0705f2627289b3'
+ROLE_MODELS = {'build': 'build_model', 'codex': 'codex_model', 'codex-security': 'security_model', 'judge': 'judge_model'}
+
+
+def configure_models(files, old, overrides):
+    path = CONFIG / 'review-judge.json'
+    config = json.loads(files[path][0])
+    keys = ('default_model', *ROLE_MODELS.values())
+    staged = {k: config.pop(k) for k in keys if k in config}
+    retained = (old or {}).get('model_choices', {})
+    if old and 'model_choices' not in old:
+        previous = old['files'].get(str(path), [None])[0]
+        if previous == LEGACY_STOCK_JUDGE:
+            retained = {'default_model': 'openai-codex/gpt-6.2-sol'}
+        elif previous == sha(files[path][0]):
+            retained = staged
+        else:
+            require(all(overrides.get(key) for key in ROLE_MODELS.values()),
+                    'custom legacy model settings cannot be recovered from the journal; specify all four role choices')
+    policy = json.loads(files[LIB / 'crew-model-policy.json'][0])
+    config.update(staged)
+    config.update({k: retained[k] for k in keys if k in retained})
+    config.update({k: overrides[k] for k in keys if overrides.get(k) is not None})
+    require(config.get('default_model') or all(config.get(k) for k in ROLE_MODELS.values()),
+            'choose a model: specify --model-id PROVIDER/ID or all four role choices')
+    for role, key in ROLE_MODELS.items():
+        model = config.get(key, config.get('default_model'))
+        require(model in policy[role], f'{role} model not admitted by installed role policy: {model}')
+        print(f'  {role}: {model}', flush=True)
+    require('default_model' not in config or any(config['default_model'] in models for models in policy.values()),
+            'default model not admitted by installed policy')
+    files[path] = (json.dumps(config, indent=2).encode() + b'\n', files[path][1])
+    return {k: config[k] for k in keys if k in config}
+
+
 def payload(uid, builders, reviewers, proxy, trusted):
     slots = slot_names(builders, reviewers)
     files = {LIB / name: (source_file(SOURCE / 'runtime' / name, trusted), 0o644) for name in LIB_FILES}
@@ -250,7 +286,7 @@ def host():
     require(Path('/proc/1/comm').read_text().strip() == 'systemd' and Path('/sys/fs/cgroup/cgroup.controllers').is_file(),
             'requires systemd as PID 1 with cgroup v2')
     for tool in ('systemctl', 'systemd-run', 'systemd-sysusers', 'systemd-tmpfiles', 'runuser',
-                 'setfacl', 'getfacl', 'bpftool', 'git', 'bash', 'tar', 'timeout', 'jq', 'flock'):
+                 'setfacl', 'getfacl', 'bpftool', 'git', 'bash', 'tar', 'timeout', 'flock'):
         require(shutil.which(tool, path=ENV['PATH']), f'missing dependency: {tool}')
 
 
@@ -395,11 +431,12 @@ class Installer:
             acl = system('/usr/bin/getfacl', '--omit-header', '--numeric', '--absolute-names', file, capture=True)
             require(f'user:{uid}:{rights}' in acl.splitlines(), f'wrong caller ACL on {file}')
 
-    def install(self, uid, builders, reviewers, proxy, files, omp):
+    def install(self, uid, builders, reviewers, proxy, files, omp, model_choices=None):
         slots = slot_names(builders, reviewers)
         old = self.preflight(uid, slots, files)
         print(f'Plan: install Crew for UID {uid}, {builders} build and {reviewers} review slots; '
               f'gateway limited to CONNECT proxy {proxy[0]}:{proxy[1]}.', flush=True)
+        choices = configure_models(files, old, model_choices or {})
         print(f'Root-owned files under {LIB}, {CONFIG}; systemd sockets, dedicated accounts and {JOURNAL}.', flush=True)
         print(f'Keep {HOME}, {LEDGER} and {STATE} on uninstall. The installer does not log in or call a model.', flush=True)
         if not confirm('Install Crew?'):
@@ -410,7 +447,8 @@ class Installer:
             make_dir(journal, 0o700, 0, 0)
         state = {'phase': 'installing', 'uid': uid, 'proxy': proxy, 'slots': slots,
                  'identities': (old or {}).get('identities', {}), 'retained': (old or {}).get('retained', {}),
-                 'ledger': (old or {}).get('ledger'), 'units_touched': False, 'files': {}}
+                 'ledger': (old or {}).get('ledger'), 'model_choices': (old or {}).get('model_choices', choices),
+                 'units_touched': False, 'files': {}}
         state['files'] = {str(p): [sha(data), mode] for p, (data, mode) in files.items()}
         state['files'][str(LIB / 'omp')] = [OMP_HASH, 0o755]
         self.save(state)
@@ -439,7 +477,7 @@ class Installer:
             print('TEST: verify gateway filter, caller access, ledger ACL and worker isolation without a model.', flush=True)
             self.test(state)
             self.path(COMMAND).symlink_to(LIB / 'bin/crew')
-            state['phase'] = 'installed'
+            state.update(phase='installed', model_choices=choices)
             self.save(state)
         except BaseException:
             print('Install failed; undoing managed runtime files and units.', file=sys.stderr, flush=True)
@@ -596,6 +634,10 @@ def main():
     install.add_argument('--proxy', required=True, help='dedicated allowlisted CONNECT proxy IPv4:port')
     install.add_argument('--builders', type=int, default=2)
     install.add_argument('--reviewers', type=int, default=2)
+    install.add_argument('--model-id', dest='default_model', help='trusted default provider/id (does not grant access)')
+    for role, key in ROLE_MODELS.items():
+        flag = {'codex': 'review', 'codex-security': 'security'}.get(role, role)
+        install.add_argument('--' + flag + '-model', dest=key, help=f'explicit provider/id for {role}')
     for command in ('uninstall', 'login', 'ready', 'check-egress'):
         subs.add_parser(command)
     args = parser.parse_args()
@@ -624,7 +666,7 @@ def main():
             files = payload(account.pw_uid, args.builders, args.reviewers, proxy, True)
             with open_omp(args.omp, True) as omp:
                 verify_omp(omp)
-                installer.install(account.pw_uid, args.builders, args.reviewers, proxy, files, omp)
+                installer.install(account.pw_uid, args.builders, args.reviewers, proxy, files, omp, vars(args))
         else:
             ancestry(Path(__file__).absolute())
             metadata(Path(__file__).absolute(), stat.S_ISREG, 0)

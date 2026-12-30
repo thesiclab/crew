@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 RUNTIME = Path(__file__).resolve().parents[1] / 'runtime'
@@ -74,8 +75,15 @@ class PipelineTest(unittest.TestCase):
 
         for name in ('crew-pipeline.py', 'crew-doctor.py', 'crew_tracker.py'):
             relocate(RUNTIME / name, lib / name)
-        shutil.copyfile(RUNTIME / 'review-judge.json', config / 'review-judge.json')
-        (config / 'review-judge.json').chmod(0o600)
+        self.config = config / 'review-judge.json'
+        fixture_config = json.loads((RUNTIME / self.config.name).read_bytes())
+        fixture_config['default_model'] = 'openai-codex/gpt-6.2-sol'
+        self.config.write_text(json.dumps(fixture_config))
+        self.config.chmod(0o600)
+        self.policy = lib / 'crew-model-policy.json'
+        shutil.copyfile(RUNTIME / self.policy.name, self.policy)
+        self.catalog = lib / 'fixture-catalog.json'
+        self.catalog.write_text(json.dumps(sorted({m for ms in json.loads(self.policy.read_bytes()).values() for m in ms})))
         shutil.copyfile(MODEL_FIXTURE, lib / 'crew-request.py')
         # The production pool deliberately refuses /tmp ancestors. The fixture
         # reserves one local slot per role without needing installed accounts.
@@ -92,8 +100,8 @@ class PipelineTest(unittest.TestCase):
     def run_crew(self, *args):
         return subprocess.run([self.crew, *args], cwd=self.src, env=self.env, capture_output=True, text=True, timeout=20)
 
-    def start(self):
-        result = self.run_crew('build', '--src', self.src, '--ref', self.base, '--spec', self.spec, '--name', 'sample')
+    def start(self, *flags):
+        result = self.run_crew('build', '--src', self.src, '--ref', self.base, '--spec', self.spec, '--name', 'sample', *flags)
         output = json.loads(result.stdout.splitlines()[-1])
         return result, Path(output['receipt'])
 
@@ -135,6 +143,83 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual((self.home / 'model-calls').read_text().splitlines(), after)
         self.source_unchanged()
 
+    def test_alternative_run_pins_builder_fix_reviews_and_judge(self):
+        # Integrators use the installed CLI's capability notice before disclosing a spec.
+        help_text = self.run_crew('build', '--help')
+        self.assertIn('pin builder, reviewers and judge', ' '.join(help_text.stdout.split()))
+        alt = 'fixture/other-model'
+        # Only this synthetic broker supports the extra provider; no production grant is changed.
+        policy = json.loads(self.policy.read_bytes())
+        for models in policy.values():
+            models.append(alt)
+        self.policy.write_text(json.dumps(policy))
+        self.catalog.write_text(json.dumps([alt]))
+        result, receipt = self.start('--model-id', alt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertCountEqual((self.home / 'selected-models').read_text().splitlines(),
+                              [f'{role} {alt}' for role in ('build', 'build', 'judge', 'judge', 'codex', 'codex-security')])
+        self.assertIn(f'model={alt} commit={self.base}', (receipt.parent / 'build.log').read_text())
+        self.assertIn(f'General review ({alt}): exit 0', (receipt.parent / 'round1.md').read_text())
+        self.assertIn(f'Selected judge model: {alt}', receipt.read_text())
+        second = self.run_crew('build', '--round2', receipt)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn(f'Security review ({alt}): exit 0', (receipt.parent / 'round2.md').read_text())
+        self.assertEqual({row.split()[1] for row in (self.home / 'selected-models').read_text().splitlines()}, {alt})
+
+    def test_inherit_default_but_keep_explicit_role_and_refuse_unadmitted_run(self):
+        default, judge = 'openai-codex/gpt-6.2-astra', 'openai-codex/gpt-6.1-sol'
+        cfg = json.loads(self.config.read_bytes())
+        cfg.update(default_model=default, judge_model=judge)
+        self.config.write_text(json.dumps(cfg))
+        refused, _ = self.start('--model-id', judge)  # Security does not grant this model.
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('not admitted for codex-security', refused.stderr)
+        self.assertFalse((self.home / 'selected-models').exists())
+        result, receipt = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        observed = (self.home / 'selected-models').read_text().splitlines()
+        self.assertEqual(set(observed), {f'{role} {default}' for role in ('build', 'codex', 'codex-security')} | {f'judge {judge}'})
+        self.assertIn(f'Selected judge model: {judge}', receipt.read_text())
+
+    def test_unavailable_selected_judge_pauses_before_reviewers(self):
+        cfg = json.loads(self.config.read_bytes())
+        cfg['judge_model'] = 'openai-codex/gpt-6.1-sol'
+        self.config.write_text(json.dumps(cfg))
+        self.catalog.write_text(json.dumps([cfg['default_model']]))
+        result, receipt = self.start()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.home / 'selected-models').read_text().splitlines(), [f"build {cfg['default_model']}"])
+        self.assertIn('review paused', (receipt.parent / 'round1.log').read_text())
+        self.assertFalse((receipt.parent / 'patch.diff').exists())
+
+    def test_empty_legacy_model_flag_refuses_before_build(self):
+        result = self.run_crew('build', '--build-only', '--src', self.src, '--ref', self.base, '--spec', self.spec,
+                               '--model', '')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('--model needs a value', result.stderr)
+        self.assertFalse((self.home / 'selected-models').exists())
+
+    def test_legacy_retry_requires_unanswered_protected_ledger_even_without_local_evidence(self):
+        result, receipt = self.start()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = receipt.parent / 'pipeline.json'
+        state = json.loads(path.read_bytes())
+        del state['models']
+        state['round2'] = {'status': 'started'}
+        path.write_text(json.dumps(state))
+        args = ('build', '--round2', receipt, '--model-id', 'openai-codex/gpt-6.2-astra')
+        second = self.run_crew(*args)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        # Simulate a legacy failed receipt with no local evidence; the ledger still has the answers.
+        state['round2'] = {'status': 'failed'}
+        path.write_text(json.dumps(state))
+        (receipt.parent / 'role-evidence').rename(receipt.parent / 'saved-evidence')
+        calls = (self.home / 'selected-models').read_bytes()
+        denied = self.run_crew(*args)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn('ledger cannot confirm an unanswered second pass', denied.stderr)
+        self.assertEqual((self.home / 'selected-models').read_bytes(), calls)
+
     def test_build_only_records_landed_and_failed_results(self):
         args = ('build', '--build-only', '--src', self.src, '--ref', self.base, '--spec', self.spec)
         for label, code in [('successful', 0), ('failed', 42)]:
@@ -157,6 +242,7 @@ class PipelineTest(unittest.TestCase):
         (self.home / 'no-security-answer').touch()
         result, receipt = self.start()
         self.assertEqual(result.returncode, 75, result.stderr + str(receipt))
+        self.assertEqual((self.home / 'judge-calls').read_text().splitlines(), ['in'])
         self.assertFalse((receipt.parent / 'patch.diff').exists())
         self.assertIn('No verified combined patch', receipt.read_text())
         self.assertTrue(any(row.split('\t')[2] == 'void' and row.split('\t')[-2] == 'security'
@@ -199,6 +285,7 @@ class BrokerTest(unittest.TestCase):
 
     def test_rpc_separates_broker_observations_from_artifacts_and_reports_eof(self):
         script = """
+import asyncio
 import importlib.util, pathlib, sys
 spec = importlib.util.spec_from_file_location('crew_request', sys.argv[1])
 request = importlib.util.module_from_spec(spec)
@@ -292,6 +379,26 @@ sys.exit(rc)
                 self.request.profile(dict(req, slot='crew-b12'), {'build': [req['model']]})
         with self.assertRaises(ValueError):
             pool.parse(b'{"builders":12,"reviewers":10}')
+
+    def test_native_catalog_checked_before_prompt_and_provider_never_substituted(self):
+        selected = 'openai-codex/gpt-6.2-astra'
+        body = {'model': 'gpt-6.2-astra', 'messages': [{'role': 'user', 'content': 'fixture'}]}
+        request = self.model.inference(body, selected)
+        native = AsyncMock(side_effect=[(200, {'data': [{'id': selected}]}), (200, {'choices': []})])
+        with patch.object(self.model, 'native', native):
+            self.assertEqual(asyncio.run(self.model.infer_selected(request, lambda: selected)), (200, {'choices': []}))
+            self.assertEqual([call.args for call in native.await_args_list], [('/v1/models',), ('/v1/chat/completions', request)])
+        with patch.object(self.model, 'native', AsyncMock(return_value=(200, {'data': [{'id': selected}]}))) as native:
+            with self.assertRaises(PermissionError):
+                asyncio.run(self.model.infer_selected(request, lambda: 'openai-codex/changed'))
+            native.assert_awaited_once_with('/v1/models')
+        with patch.object(self.model, 'native', AsyncMock(return_value=(200, {'data': [{'id': 'other/gpt-6.2-astra'}]}))) as native:
+            with self.assertRaises(PermissionError):
+                asyncio.run(self.model.infer_selected(request, lambda: selected))
+            native.assert_awaited_once_with('/v1/models')
+            with self.assertRaises(PermissionError):
+                asyncio.run(self.model.infer_selected(dict(request, model='other/gpt-6.2-astra'), lambda: selected))
+            native.assert_awaited_once_with('/v1/models')
 
     def test_gateway_refuses_provider_overrides(self):
         base = {'model': 'model', 'messages': [{'role': 'user', 'content': 'plain text'}]}

@@ -17,7 +17,7 @@ JUDGE_STAGES = {"in": ("skip", "escalate"), "out": ("fix", "issue", "operator-de
 JUDGE_REASON_MAX = 300
 MAX_ROUNDS = 2
 EXIT_MISSING = 4
-WHO = {"security": "Codex security"}
+WHO = {"security": "Security"}
 R2_RULE = ("Provenance findings require a fix in every round. Other round-two findings are local issue drafts.")
 # The verdict line: alone on its line, optional markdown emphasis or code ticks around it. A quoted code line
 # ("> SECURITY: no") does not count. The LAST such line in the answer wins.
@@ -259,7 +259,7 @@ def status(rows, repo, branch, sha=None, *, logical_run=None):
         if j["verdict"] == "skip":
             skip = j
     if not missing:
-        print("review-rounds status: ok: the Codex review and the Codex security review are both done in this scope")
+        print("review-rounds status: ok: the general review and the security review are both done in this scope")
         return 0
     if skip is not None:
         if sha and sha_match(sha, skip["sha"]):
@@ -388,6 +388,8 @@ def main():
         if name == "start":
             for k in ("--run-id", "--sha", "--name", "--pid"):
                 p.add_argument(k, required=True)
+    sub.choices["check"].add_argument("--unanswered-pass", action="store_true",
+                                     help="require no active or completed second-pass attempt for this role")
     p = sub.add_parser("end"); p.add_argument("--run-id", required=True)
     sub.add_parser("verdict")
     p = sub.add_parser("status"); p.add_argument("repo"); p.add_argument("branch"); p.add_argument("--sha")
@@ -423,6 +425,11 @@ def main():
         print("\n".join(history(runs)) or "  no rounds yet")
         if a.cmd == "show":
             return 0
+        if a.unanswered_pass:
+            if not a.round2 or not any(same_scope(r, a.repo, a.branch, a.logical_run) for r in rows):
+                die("cannot confirm a scoped run in the protected ledger")
+            if any("round2=requested" in run["start"]["note"].split() for run in counted(runs)):
+                die("a second-pass role already ran or is active")
         ok, _, msg = decide(runs, a.reviewer, round2=a.round2)
         print("review-rounds: " + " ".join(msg))
         return 0 if ok else 3

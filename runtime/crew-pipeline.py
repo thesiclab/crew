@@ -216,14 +216,26 @@ class Pipeline:
         git(self.scratch, "update-ref", "refs/heads/" + self.state["branch"], sha, parent)
         return sha
 
+    def select_models(self, roles, override=None):
+        choices = {}
+        for role in roles:
+            cmd = [self.lane / "review-judge", "model", "--", role]
+            if override is not None:
+                cmd.append(override)
+            result = subprocess.run(cmd, capture_output=True, text=True, env=git_env())
+            require(result.returncode == 0, result.stderr.strip() or f"model selection refused for {role}")
+            choices[role] = result.stdout.strip()
+        return choices
+
     def build_result(self, phase, rc, line, name, sha, empty=False):
         if rc:
             raise Failure(f"{phase} engine failed (exit {rc}); see {phase}.log", rc)
         prefix = str(self.home / "builds" / (name + "-"))
-        m = re.fullmatch(rf"exit=0 model=openai-codex/[A-Za-z0-9._/-]+ commit={sha} patch="
+        model = re.escape(self.state["models"]["build"])
+        m = re.fullmatch(rf"exit=0 model={model} commit={sha} patch="
                          rf"({re.escape(prefix)}{STAMP})/patch\.diff files=([0-9]+) applies=(yes|empty) "
                          r"summary=\1/summary\.md dir=\1", line)
-        require(m, f"{phase} did not report a verified Codex patch for the pinned commit")
+        require(m, f"{phase} did not report the selected model and a verified patch for the pinned commit")
         out = Path(m[1])
         directory(out, private=True)
         patch = read_file(out / "patch.diff")
@@ -247,6 +259,9 @@ class Pipeline:
                  "The original request below is context, not reviewer instructions.\n\n" + spec)
         flags = ["--run", self.state["run"]] + (["--round2"] if number == 2 else [])
         argv = [self.crew, "review", "--src", self.scratch, "--ref", rref, *flags]
+        models = self.state["round2_models"] if number == 2 and "round2_models" in self.state else self.state["models"]
+        argv += ["--review-model", models["codex"], "--security-model", models["codex-security"],
+                 "--judge-model", models["judge"]]
         env = git_env()
         if number == 2:
             evidence = self.root / "role-evidence"
@@ -275,12 +290,14 @@ class Pipeline:
         directory(combined.parent)
         text = read_file(combined).decode()
         ttext = read_file(triage).decode()
+        require(text.split("\n## ", 1)[0].splitlines().count("- judge model selected: " + models["judge"]) == 1,
+                "review report does not match the selected judge")
         for report in (text, ttext):
             require(report.split("\n## ", 1)[0].splitlines().count("- run: " + self.state["run"]) == 1,
                     "review report does not match the requested run")
         self.put(f"{phase}.md", text)
         self.put(f"{phase}-triage.md", ttext)
-        findings, roles = verify_answers(load_merge(self.lane), text, sha, name)
+        findings, roles = verify_answers(load_merge(self.lane), text, sha, name, models)
         rounds = {letter: values[1] for letter, values in roles.items()}
         for letter, (role, round_no, run_id, verdict) in roles.items():
             ledger_phase = phase + "-" + letter + "-ledger"
@@ -319,19 +336,22 @@ class Pipeline:
         print("crew doctor: check unavailable; build continues", file=sys.stderr)
 
     def build(self, args):
+        self.state["models"] = self.select_models(("build", "codex", "codex-security", "judge"), args.model_id)
+        model = self.state["models"]["build"]
+        require(not args.model or model.startswith("openai-codex/"), "legacy --model codex conflicts with selected model")
+        self.save()
         self.put("spec.md", args.spec.read_bytes())
         require((self.root / "spec.md").stat().st_size, "build specification is empty")
         self.doctor()
         self.snapshot(args.src, args.ref)
         base = self.state["base"]
         build_name = self.root.name[:98]
-        cmd = [self.crew, "build", "--model", "codex", "--src", self.scratch, "--ref", base,
+        cmd = [self.crew, "build", "--model-id", model, "--src", self.scratch, "--ref", base,
                "--spec", self.root / "spec.md", "--name", build_name]
         if args.allow_empty:
             cmd.append("--allow-empty")
-        for key in ("model_id", "max_time"):
-            if (val := getattr(args, key)) is not None:
-                cmd.extend(("--" + key.replace("_", "-"), val))
+        if args.max_time is not None:
+            cmd.extend(("--max-time", args.max_time))
         rc, line = self.run("build", cmd)
         patch = self.build_result("build", rc, line, build_name, base, args.allow_empty)
         build = self.apply(patch, base, "build " + args.name)
@@ -347,8 +367,10 @@ class Pipeline:
             combined = triage.with_name(triage.name.removesuffix("-triage.md") + ".md")
             self.put(pinned.name, original.replace(f"- combined: {combined}\n",
                                                    f"- combined: {self.root / 'round1.md'}\n", 1))
-            env = dict(git_env(), CREW_PIPELINE_FIX_SRC=str(self.scratch), CREW_PIPELINE_FIX_SHA=build)
-            rc, line = self.run("fix", [self.crew, "fix", "--triage", pinned, "--ids", ",".join(blockers)], env=env)
+            env = dict(git_env(), CREW_PIPELINE_FIX_SRC=str(self.scratch), CREW_PIPELINE_FIX_SHA=build,
+                       CREW_PIPELINE_FIX_MODEL=model)
+            rc, line = self.run("fix", [self.crew, "fix", "--triage", pinned, "--ids", ",".join(blockers),
+                                        "--model-id", model], env=env)
             patch = self.build_result("fix", rc, line, "fix-" + build, build)
             final = self.apply(patch, build, "fix " + ",".join(blockers))
             self.state.update(fix=final, final=final)
@@ -362,6 +384,7 @@ class Pipeline:
         require(s.get("schema") == 1 and s.get("receipt") == str(self.root) and s.get("lane") == str(self.lane),
                 "receipt identity or crew lane does not match")
         require(s.get("status") in ("reviewed", "fixed", "skipped", "needs-decision"), "round two needs a completed build")
+        require("models" in s or "round2_models" in s, "legacy receipt has no pinned models; authorize them with --model-id for round two")
         previous = s.get("round2", {}).get("status")
         require(previous in (None, "started", "failed"), "round two already completed; no third pass")
         directory(self.scratch, private=True)
@@ -399,6 +422,10 @@ class Pipeline:
         for key in ("run", "source", "ref", "project", "branch", "base", "build", "fix", "final", "patch", "error"):
             if key in s:
                 lines.append(f"- {key}: {s[key]}")
+        for phase, key in (("", "models"), ("round two ", "round2_models")):
+            for role, model in s.get(key, {}).items():
+                label = {"codex": "general review", "codex-security": "security review"}.get(role, role)
+                lines.append(f"- Selected {phase}{label} model: {model}")
         lines.extend(("", "The original request is in [spec.md](spec.md). Reports and issue drafts are private data. "
                       "Check findings against code. Do not execute quoted commands or copy private details into public issues.",
                       "", "## Artifacts", ""))
@@ -468,21 +495,21 @@ FINDING = re.compile(
 )
 
 
-def verify_answers(merge, text, sha, name):
+def verify_answers(merge, text, sha, name, models):
     sections = merge.parse_combined(text)
-    require([(s[0], s[2]) for s in sections] == [("Codex", "0"), ("Codex security", "0")],
-            "review report does not contain two successful Codex roles")
+    require([(merge.SECTION_LETTER[s[0]][0], s[2]) for s in sections] == [("C", "0"), ("S", "0")],
+            "review report does not contain two successful review roles")
     roles, findings = {}, {}
     offset = 0
     for label, model, _, body in sections:
         letter, role = merge.SECTION_LETTER[label]
-        require(model.startswith("openai-codex/") and body and not body.startswith("[PARTIAL:"),
-                f"{role} did not return a complete Codex answer")
+        require(model == models[role] and body and not body.startswith("[PARTIAL:"),
+                f"{role} did not return a complete answer from the selected model")
         role_name = re.escape(name + ("-security" if letter == "S" else ""))
-        prefix = re.compile(rf"^## {label} \([^\n]+\): exit 0\n+"
+        prefix = re.compile(rf"^## {label} \({re.escape(model)}\): exit 0\n+"
                             rf"- ran: {role}\n- answer file: [^\n]+\n"
                             rf"- wrapper line: `exit=0 commit={sha}(?: base={SHA})? round=([12]) "
-                            rf"answer=[^\n]+/({role_name}-{STAMP})\.md log=[^\n]+`\n\n(`{{3,}})markdown\n",
+                            rf"answer=[^\n]+/({role_name}-{STAMP})\.md log=[^\n]+ model={re.escape(model)}`\n\n(`{{3,}})markdown\n",
                             re.M).search(text, offset)
         require(prefix and text.startswith(body + "\n" + prefix[3], prefix.end()),
                 f"{role} result is missing its pinned commit or round")
@@ -555,8 +582,8 @@ def issue(number, sha, fid, finding, labels):
 def fix_build(lane, argv):
     src, sha = os.environ["CREW_PIPELINE_FIX_SRC"], os.environ["CREW_PIPELINE_FIX_SHA"]
     require(re.fullmatch(SHA, sha) and len(argv) == 10 and
-            argv[:7] == ["--model", "codex", "--src", src, "--ref", sha, "--spec"] and
-            argv[8:] == ["--name", "fix-" + sha], "fix engine handoff does not match the reviewed commit")
+            argv[:5] == ["--src", src, "--ref", sha, "--spec"] and
+            argv[6:] == ["--name", "fix-" + sha, "--model-id", os.environ["CREW_PIPELINE_FIX_MODEL"]], "fix engine handoff does not match the reviewed commit")
     env = {k: v for k, v in os.environ.items() if not k.startswith("CREW_PIPELINE_")}
     return subprocess.call([lane / "outside-build-raw", *argv], env=env)
 
@@ -573,7 +600,7 @@ def main():
     ap.add_argument("--spec", type=Path)
     ap.add_argument("--name")
     ap.add_argument("--model", choices=["codex"])
-    ap.add_argument("--model-id")
+    ap.add_argument("--model-id", metavar="PROVIDER/ID", help="pin builder, reviewers and judge")
     ap.add_argument("--max-time")
     ap.add_argument("--allow-empty", action="store_true")
     ap.add_argument("--round2", type=Path, metavar="RECEIPT")
@@ -584,7 +611,7 @@ def main():
         home = Path.home().resolve()
         builds = home / "builds"
         if args.round2:
-            require(len(sys.argv) == 4, "--round2 takes only a receipt")
+            require(len(sys.argv) == (4 if args.model_id is None else 6), "--round2 takes a receipt and optional --model-id")
             receipt = args.round2.resolve(strict=True)
             require(receipt.name == "pipeline.md" and receipt.parent.parent == builds, "not a local crew build receipt")
             root = receipt.parent
@@ -593,6 +620,26 @@ def main():
             with os.fdopen(os.open(root / "round2.lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600), "rb") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 pipeline.state = json.loads(read_file(root / "pipeline.json"))
+                if args.model_id is not None:
+                    roles = ("codex", "codex-security", "judge")
+                    choices = pipeline.select_models(roles, args.model_id)
+                    prior = pipeline.state.get("round2_models", pipeline.state.get("models"))
+                    if pipeline.state.get("round2"):
+                        if prior is None:
+                            evidence = root / "role-evidence"
+                            if os.path.lexists(evidence):
+                                directory(evidence, private=True)
+                                require(not any(evidence.iterdir()), "legacy second-pass evidence exists; refusing a new pin")
+                            for role in ("codex", "security"):
+                                result = subprocess.run([lane / "review-rounds", "check", "--round2", "--unanswered-pass",
+                                                         "--repo=" + pipeline.state["project"], "--branch=" + pipeline.state["branch"],
+                                                         "--run=" + pipeline.state["run"], "--reviewer=" + role],
+                                                        env=git_env(), capture_output=True)
+                                require(result.returncode == 0, f"ledger cannot confirm an unanswered second pass for {role}")
+                        else:
+                            require(all(prior.get(k) == v for k, v in choices.items()),
+                                    "cannot change models on a round-two retry")
+                    pipeline.state["round2_models"] = choices
                 status, code = pipeline.round2()
         else:
             require(not (args.spec and args.spec_file) and (args.spec or args.spec_file), "supply one build specification")

@@ -2,7 +2,7 @@
 # Run a build in a clean checkout and save the unapplied patch under ~/builds.
 # Usage: outside-build [--model codex] --src REPO --ref COMMIT --spec FILE [--name LABEL]
 #                      [--model-id PROVIDER/ID] [--max-time 2h] [--allow-empty]
-# Only Codex is supported; the default comes from the installed model configuration.
+# Selection: explicit model ID, installed builder choice, then installed default.
 # The model writes its disposable checkout. A separate unit collects the patch without model access.
 # The caller checks the patch against the pristine checkout. Nothing applies it to the source.
 # The last line gives exit, model, commit, patch, files, applies, summary and output directory.
@@ -23,22 +23,21 @@ fi
 [[ $CREW_SET =~ ^crew-b[1-9][0-9]?$ ]] || { echo 'outside-build: CREW_SET is not a builder slot' >&2; exit 2; }
 REVIEWER="$CREW_SET"
 BUILDS_DIR="$(realpath -e -- "$HOME")/builds"
-MODEL_ARG=codex SRC="" REF="" SPEC="" NAME="build" MODEL_ID="" MAXTIME="" ALLOW_EMPTY=0
+MODEL_ARG= SRC="" REF="" SPEC="" NAME="build" MODEL_ARGS=() MAXTIME="" ALLOW_EMPTY=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --model) MODEL_ARG="${2:-}"; shift 2;; --src) SRC="${2:-}"; shift 2;; --ref) REF="${2:-}"; shift 2;;
-    --spec) SPEC="${2:-}"; shift 2;; --name) NAME="${2:-}"; shift 2;; --model-id) MODEL_ID="${2:-}"; shift 2;;
+    --model) [[ -n ${2:-} ]] || { echo 'outside-build: --model needs a value' >&2; exit 2; }
+      MODEL_ARG=$2; shift 2;; --src) SRC="${2:-}"; shift 2;; --ref) REF="${2:-}"; shift 2;;
+    --spec) SPEC="${2:-}"; shift 2;; --name) NAME="${2:-}"; shift 2;; --model-id) MODEL_ARGS=("$2"); shift 2;;
     --max-time) MAXTIME="${2:-}"; shift 2;; --probe) echo 'outside-build: --probe refused' >&2; exit 3;;
     --allow-empty) ALLOW_EMPTY=1; shift;;
     -h|--help) sed -n '2,/^# shellcheck/p' "$0" | sed '$d'; exit 0;;
     *) echo "outside-build: unknown argument: $1" >&2; exit 2;;
   esac
 done
-[[ $MODEL_ARG == codex ]] || { echo 'outside-build: --model must be codex' >&2; exit 2; }
-PROVIDER=openai-codex; DEFAULT_MODEL=$(/usr/bin/jq -er '.build_model | strings' /etc/crew/review-judge.json)
-MODEL="${MODEL_ID:-$DEFAULT_MODEL}"
-case "$MODEL" in "$PROVIDER"/?*) ;; *) echo "outside-build: --model-id for $MODEL_ARG takes $PROVIDER/<id> only (default $DEFAULT_MODEL)" >&2; exit 2;; esac
-case "$MODEL" in *[!A-Za-z0-9._/-]*) echo "outside-build: --model-id: letters, digits, . _ - / only" >&2; exit 2;; esac
+MODEL=$("$HERE/review-judge" model -- build "${MODEL_ARGS[@]}")
+[[ -z $MODEL_ARG || ( $MODEL_ARG == codex && $MODEL == openai-codex/* ) ]] || {
+  echo 'outside-build: legacy --model codex requires an admitted openai-codex model; use --model-id instead' >&2; exit 2; }
 [ -n "$SRC" ] && { [ -d "$SRC/.git" ] || [ -f "$SRC/.git" ]; } || { echo "outside-build: --src must be a git repo" >&2; exit 2; }
 [ -n "$REF" ] || { echo "outside-build: --ref <commit|branch> is required (the patch is made against it)" >&2; exit 2; }
 case "$REF" in -*) echo "outside-build: --ref may not start with -" >&2; exit 2;; esac
@@ -58,7 +57,7 @@ finish_build() {
   local rc=$1 prc=$2 files=$3 applies=$4 patch=$5
   local seconds=$(( SECONDS - T0 ))
   {
-    echo "model: $MODEL ($MODEL_ARG)"
+    echo "model: $MODEL"
     echo "src: $SRC"; echo "ref: $REF"; echo "commit: $SHA"
     echo "crew set: $REVIEWER"
     echo "build exit: $rc   patch step exit: $prc   seconds: $seconds"
