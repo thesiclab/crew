@@ -90,7 +90,7 @@ name_from_args() {
     while (( $# )); do
         case $1 in
             --name) (( $# >= 2 )) || break; name=$2; shift ;;
-            --src|--prompt|--ref|--max-time|--codex-model|--format|--model|--model-id|--spec)
+            --src|--prompt|--ref|--max-time|--review-model|--codex-model|--security-model|--judge-model|--format|--model|--model-id|--spec)
                 (( $# >= 2 )) || break; shift ;;
         esac
         shift
@@ -118,13 +118,13 @@ case "$verb" in
         pick builder "${builders[@]}"
         exec "$HERE/outside-build-raw" "$@" ;;
     fix)
-        triage= ids=
+        triage= ids= model_args=()
         while (( $# )); do
             case "$1" in
-                --triage|--ids) (( $# >= 2 )) && [[ -n $2 ]] || die "$1 needs a value" ;;
+                --triage|--ids|--model-id) (( $# >= 2 )) && [[ -n $2 ]] || die "$1 needs a value" ;;
                 *) die "unknown fix argument: $1" ;;
             esac
-            case "$1" in --triage) triage=$2 ;; --ids) ids=$2 ;; esac
+            case "$1" in --triage) triage=$2 ;; --ids) ids=$2 ;; --model-id) model_args=(--model-id "$2") ;; esac
             shift 2
         done
         [[ -n $triage ]] || die 'fix needs --triage <triage.md>'
@@ -136,7 +136,7 @@ case "$verb" in
         IFS=$'\t' read -r src sha <<<"$project"
         name="fix-$sha"
         pick builder "${builders[@]}"
-        "$HERE/outside-build" --model codex --src "$src" --ref "$sha" --spec "$spec" --name "$name" ;;
+        "$HERE/outside-build" --src "$src" --ref "$sha" --spec "$spec" --name "$name" "${model_args[@]}" ;;
     status)
         (( $# <= 1 )) || die 'status takes at most one build label or ID'
         if (( $# == 0 )); then load_sets; status; fi

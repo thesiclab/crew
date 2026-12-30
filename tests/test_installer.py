@@ -146,7 +146,9 @@ class SyntheticHost:
             return None
         raise AssertionError((name, args, kwargs))
 
-    def install(self, *, confirm=True, omp=OMP, builders=11):
+    def install(self, *, confirm=True, omp=OMP, builders=11, choices=None):
+        if choices is None:
+            choices = {'default_model': 'openai-codex/gpt-6.2-sol'}  # The synthetic operator's selection.
         files = crew.payload(CALLER, builders, 2, PROXY, False)
         # System socket ownership is synthetic; the real UNIX socket, its mode and all other
         # lifecycle operations are tested on disk rather than mocked.
@@ -162,13 +164,72 @@ class SyntheticHost:
 
         with patch.object(crew, 'confirm', return_value=confirm), patch.object(Path, 'lstat', owners):
             self.installer.parents()
-            self.installer.install(CALLER, builders, 2, PROXY, files, io.BytesIO(omp))
+            self.installer.install(CALLER, builders, 2, PROXY, files, io.BytesIO(omp), choices)
 
 
 class InstallerTest(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory(prefix='crew-test-'))
         self.host = self.enterContext(SyntheticHost(directory))
+
+    def test_staged_roles_survive_explicit_default_with_retained_and_cli_precedence(self):
+        files = crew.payload(CALLER, 1, 1, PROXY, False)
+        path = crew.CONFIG / 'review-judge.json'
+        cfg = json.loads(files[path][0])
+        sol, astra = 'openai-codex/gpt-6.2-sol', 'openai-codex/gpt-6.2-astra'
+        cfg.update(build_model=sol, security_model=sol, judge_model=sol)
+        files[path] = (json.dumps(cfg).encode(), files[path][1])
+        result = crew.configure_models(files, {'model_choices': {'security_model': astra, 'judge_model': astra}},
+                                       {'default_model': astra, 'judge_model': sol})
+        self.assertEqual(result, dict(default_model=astra, build_model=sol, security_model=astra, judge_model=sol))
+
+    def test_fresh_install_requires_default_or_every_role_before_writing(self):
+        model = 'openai-codex/gpt-6.2-astra'
+        roles = {key: model for key in crew.ROLE_MODELS.values()}
+        for choices in ({}, {k: v for k, v in roles.items() if k != 'judge_model'}):
+            with self.subTest(choices=choices), self.assertRaisesRegex(ValueError, 'specify --model-id'):
+                self.host.install(choices=choices)
+            self.assertIsNone(self.host.installer.saved())
+            self.assertFalse(self.host.path(crew.CONFIG).exists())
+        self.host.install(choices=roles)
+        config = json.loads(self.host.path(crew.CONFIG / 'review-judge.json').read_bytes())
+        self.assertNotIn('default_model', config)
+        self.assertEqual({key: config[key] for key in roles}, roles)
+
+    def test_recognized_legacy_stock_selection_survives_reinstall(self):
+        self.host.install()
+        old = self.host.installer.saved()
+        self.host.installer.remove(old)
+        old.pop('model_choices')
+        old['files'][str(crew.CONFIG / 'review-judge.json')][0] = crew.LEGACY_STOCK_JUDGE
+        self.host.installer.save(old)
+        self.host.install(choices={})
+        self.assertEqual(self.host.installer.saved()['model_choices'], {'default_model': 'openai-codex/gpt-6.2-sol'})
+
+    def test_model_choices_survive_reinstall_without_widening_role_policy(self):
+        choices = dict(default_model='openai-codex/gpt-6.2-astra', build_model='openai-codex/gpt-6.1-sol')
+        with self.assertRaisesRegex(ValueError, 'codex-security model not admitted'):
+            self.host.install(choices={**choices, 'security_model': choices['build_model']})
+        self.assertFalse(self.host.path(crew.CONFIG).exists())
+        self.host.install(choices=choices)
+        self.host.installer.remove(self.host.installer.saved())
+        self.host.install(choices={})
+        config = json.loads(self.host.path(crew.CONFIG / 'review-judge.json').read_bytes())
+        self.assertEqual({k: config[k] for k in choices}, choices)
+        self.assertNotIn('security_model', config)
+        self.assertEqual(self.host.path(crew.LIB / 'crew-model-policy.json').read_bytes(),
+                         (ROOT / 'runtime/crew-model-policy.json').read_bytes())
+
+    def test_custom_legacy_journal_needs_explicit_choices(self):
+        self.host.install()
+        old = self.host.installer.saved()
+        old.pop('model_choices')  # Older approved config, no original contents in its journal.
+        self.host.installer.remove(old)
+        old['files'][str(crew.CONFIG / 'review-judge.json')][0] = crew.sha(b'old custom configuration')
+        self.host.installer.save(old)
+        with self.assertRaisesRegex(ValueError, 'specify all four role choices'):
+            self.host.install(choices={})
+        self.assertFalse(self.host.path(crew.CONFIG).exists())
 
     def test_lifecycle_preserves_roles_and_existing_data(self):
         self.host.install()

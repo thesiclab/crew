@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one queued Codex review. --security selects the independent security role.
+# Run one queued review. --security selects the independent security role.
 # The site configuration selects each profile's default. See review-core for round rules.
 set -euo pipefail
 HERE=$(dirname "$(readlink -f -- "$0")")

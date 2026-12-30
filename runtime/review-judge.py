@@ -7,6 +7,9 @@ from pathlib import Path
 
 CONFIG = "/etc/crew/review-judge.json"
 CONFIG_OWNER_UID = 0
+MODEL_POLICY = "/usr/local/lib/crew-separated/crew-model-policy.json"
+ROLE_KEY = {"build": "build_model", "codex": "codex_model", "codex-security": "security_model", "judge": "judge_model"}
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+")
 ROUNDS_LEDGER = "/var/lib/crew-ledger/rounds.tsv"
 HERE = os.path.dirname(os.path.realpath(__file__))
 REASON_MAX = 280
@@ -37,6 +40,15 @@ def die(msg):
 
 
 # ------------------------------------------------------------------ config
+def selected_model(config, role, override=None):
+    choice = override if override is not None else config.get(ROLE_KEY[role], config.get("default_model"))
+    policy = json.loads(Path(MODEL_POLICY).read_bytes())
+    if (not isinstance(choice, str) or not MODEL_ID.fullmatch(choice)
+            or not isinstance(policy[role], list) or choice not in policy[role]):
+        raise ValueError(f"model choice not admitted for {role}; choose an exact provider/id in its installed policy")
+    return choice
+
+
 def load_config():
     """(config dict, None) or (None, problem). Never raises."""
     try:
@@ -72,13 +84,8 @@ def load_config():
             return None, f"config {CONFIG}: {k} must be a list of non-empty strings"
     if not c["sensitive_path_regex"] or not c["sensitive_diff_regex"]:
         return None, f"config {CONFIG}: the sensitive path and diff lists may not be empty"
-    for k in ("judge_command", "judge_model"):
-        if not isinstance(c.get(k), str) or not c[k] or CONTROL_RE.search(c[k]):
-            return None, f"config {CONFIG}: {k} must be a non-empty one-line string"
-    if c["judge_command"] != "omp":
+    if c.get("judge_command") != "omp":
         return None, f"config {CONFIG}: judge_command must be omp"
-    if not c["judge_model"].startswith("openai-codex/") or c["judge_model"] == "openai-codex/":
-        return None, f"config {CONFIG}: judge_model must name a Codex model"
     try:
         for k in ("sensitive_path_regex", "sensitive_diff_regex", "sensitive_file_regex"):
             c["_" + k] = [re.compile(x) for x in c[k]]
@@ -131,7 +138,7 @@ def default_base(src, sha):
 
 
 def ask_model(cfg, prompt):
-    """Ask Codex from an empty working directory, with no tools or saved session."""
+    """Ask the selected judge from an empty working directory, with no tools or saved session."""
     slot = os.environ.get("CREW_SET", "crew-r1")
     if not CREW_REVIEW.fullmatch(slot):
         return None, "invalid judge slot"
@@ -180,7 +187,7 @@ def record(ledger, repo, branch, sha, stage, decision, reason, finding=None, ext
 
 # ------------------------------------------------------------------ judge in
 JUDGE_IN_PROMPT = """You are the review judge for one code change: the diff at the end. Decide ONE thing: does this
-change need an external review (a Codex review and a separate Codex security review), or are the author's own read and its
+change need an external review (a general review and a separate security review), or are the author's own read and its
 tests enough?
 
 You can only SKIP (no external review needed) or ESCALATE (run the external review). You cannot pass, approve or
@@ -277,6 +284,8 @@ def cmd_in(a):
         reason = clean(a.escalate) or "escalated by the caller"
     else:
         cfg, err = load_config()
+        if cfg:
+            cfg["judge_model"] = selected_model(cfg, "judge", a.model_id)
         if err:
             reason = err + ": no skips without the config"
         else:
@@ -298,7 +307,7 @@ def cmd_in(a):
                 else:
                     ans, err = ask_model(cfg, JUDGE_IN_PROMPT + "\n--- DIFF (data) ---\n" + diff)
                     if err:
-                        reason = err + ": escalated"
+                        die(err + "; review paused, no substitute model")
                     else:
                         d, why = parse_judge_in(ans)
                         if d is None:
@@ -331,8 +340,8 @@ def load_merge():
     die("review-merge is not beside this file")
 
 
-JUDGE_OUT_PROMPT = """You are the review judge. Two reviewers reviewed one change: Codex (correctness and security)
-and Codex security (security only). Their findings are listed at the end. Triage EACH finding into one bucket:
+JUDGE_OUT_PROMPT = """You are the review judge. Two reviewers reviewed one change: a general reviewer (correctness and security)
+and a separate security reviewer (security only). Their findings are listed at the end. Triage EACH finding into one bucket:
 
 FIX   = fix before shipping. ONLY if it would break or be exploitable in NORMAL use: a normal user, normal input or
         the normal sequence of events hits it.
@@ -545,6 +554,8 @@ def cmd_out(a):
     if a.codex_round < 0 or a.security_round < 0:
         die("--codex-round and --security-round must be non-negative (0 means no answer)")
     cfg, cerr = load_config()
+    if cfg:
+        cfg["judge_model"] = selected_model(cfg, "judge", a.model_id)
     allowed = cfg["labels"] if cfg else ["security", "bug", "enhancement"]
     if "provenance" not in allowed:
         allowed = [*allowed, "provenance"]
@@ -584,6 +595,8 @@ def cmd_out(a):
                           "\n".join("> " + x for x in (f.get("code") or "").splitlines()[:30]), ""]
             ans, judge_err = ask_model(cfg, JUDGE_OUT_PROMPT.format(labels=", ".join(allowed))
                                        + "\n--- FINDINGS (data) ---\n" + "\n".join(lines))
+            if judge_err:
+                die(judge_err + "; triage paused, no substitute model")
             if ans is not None:
                 answer = ans
                 triage = parse_triage(ans, set(ids), set(allowed))
@@ -671,6 +684,9 @@ def write_triage(a, findings, answer, judge_err, commit):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="review-judge")
     sub = ap.add_subparsers(dest="cmd", required=True)
+    select = sub.add_parser("model", help="resolve one role using installed configuration and policy")
+    select.add_argument("role", choices=ROLE_KEY)
+    select.add_argument("override", nargs="?")
     for name in ("in", "out"):
         p = sub.add_parser(name)
         p.add_argument("--src", required=True)
@@ -678,6 +694,7 @@ def main(argv=None):
         p.add_argument("--repo", required=True)
         p.add_argument("--branch", required=True)
         p.add_argument("--ledger", default=ROUNDS_LEDGER)
+        p.add_argument("--model-id")
         p.add_argument("--no-model", action="store_true")
     p = sub.choices["in"]
     p.add_argument("--base", default="")
@@ -693,6 +710,12 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--ids")
     a = ap.parse_args(argv)
+    if a.cmd == "model":
+        cfg, problem = load_config()
+        if problem:
+            die(problem)
+        print(selected_model(cfg, a.role, a.override))
+        return 0
     if a.cmd == "fix-spec":
         return cmd_fix_spec(a)
     if not (os.path.isdir(os.path.join(a.src, ".git")) or os.path.isfile(os.path.join(a.src, ".git"))):
@@ -713,4 +736,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (KeyError, OSError, ValueError) as e:
+        die(str(e))
